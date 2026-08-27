@@ -106,18 +106,64 @@ class InvalidURL extends HttpError {
 	}
 }
 
-function assertValidURL(maybeUrl: string) {
-	if (!URL.canParse(maybeUrl)) {
-		throw new InvalidURL(maybeUrl);
+class DisallowedURL extends HttpError {
+	constructor(private readonly url: string) {
+		super("URL not allowed", 403, false);
+	}
+	get data() {
+		return { url: this.url };
 	}
 }
 
-function switchRemote(url: URL, remote: string) {
+/**
+ * Hosts that previews may be proxied to. A preview `remote` is always the
+ * workers.dev deployment of the worker being previewed.
+ */
+const ALLOWED_REMOTE_HOSTS = ["workers.dev"];
+
+/**
+ * Hosts that a session `exchange_url` may point at. These are issued by the
+ * Cloudflare API (or the workers.dev edge preview endpoint) in response to an
+ * authenticated call made by the client.
+ */
+const ALLOWED_EXCHANGE_HOSTS = ["workers.dev", "cloudflare.com"];
+
+function isHostAllowed(hostname: string, allowedSuffixes: string[]) {
+	// Trailing dots denote a fully qualified domain name, and are ignored when matching
+	const host = hostname.toLowerCase().replace(/\.$/, "");
+	return allowedSuffixes.some(
+		(suffix) => host === suffix || host.endsWith(`.${suffix}`)
+	);
+}
+
+/**
+ * Parse an untrusted, user provided URL that this worker is going to fetch,
+ * rejecting anything that is not an https URL on an expected preview host.
+ * This prevents the worker from being used as an open proxy against arbitrary
+ * (including internal) destinations.
+ */
+function parseAllowedURL(maybeUrl: string, allowedSuffixes: string[]): URL {
+	if (!URL.canParse(maybeUrl)) {
+		throw new InvalidURL(maybeUrl);
+	}
+	const url = new URL(maybeUrl);
+	if (
+		url.protocol !== "https:" ||
+		url.username !== "" ||
+		url.password !== "" ||
+		(url.port !== "" && url.port !== "443") ||
+		!isHostAllowed(url.hostname, allowedSuffixes)
+	) {
+		throw new DisallowedURL(maybeUrl);
+	}
+	return url;
+}
+
+function switchRemote(url: URL, remote: URL) {
 	const workerUrl = new URL(url);
-	const remoteUrl = new URL(remote);
-	workerUrl.hostname = remoteUrl.hostname;
-	workerUrl.protocol = remoteUrl.protocol;
-	workerUrl.port = remoteUrl.port;
+	workerUrl.hostname = remote.hostname;
+	workerUrl.protocol = remote.protocol;
+	workerUrl.port = remote.port;
 	return workerUrl;
 }
 
@@ -175,7 +221,7 @@ async function handleRequest(request: Request, env: Env) {
 	}
 
 	const original = await fetch(
-		switchRemote(url, remote),
+		switchRemote(url, parseAllowedURL(remote, ALLOWED_REMOTE_HOSTS)),
 		new Request(request, {
 			headers: {
 				...Object.fromEntries(request.headers),
@@ -227,6 +273,8 @@ async function handleRawHttp(request: Request, url: URL) {
 		throw new RawHttpFailed();
 	}
 
+	const remoteUrl = parseAllowedURL(remote, ALLOWED_REMOTE_HOSTS);
+
 	// Reassign the token to a different header
 	requestHeaders.set("cf-workers-preview-token", token);
 
@@ -246,7 +294,7 @@ async function handleRawHttp(request: Request, url: URL) {
 		}
 	}
 
-	const workerResponse = await fetch(switchRemote(url, remote), {
+	const workerResponse = await fetch(switchRemote(url, remoteUrl), {
 		method,
 		headers: requestHeaders,
 		body: method === "GET" || method === "HEAD" ? null : request.body,
@@ -318,7 +366,7 @@ async function updatePreviewToken(url: URL, env: Env) {
 		throw new TokenUpdateFailed();
 	}
 
-	assertValidURL(remote);
+	parseAllowedURL(remote, ALLOWED_REMOTE_HOSTS);
 
 	// The token can sometimes be too large for a cookie (4096 bytes).
 	// Store the token in KV, and allow lookups
@@ -355,15 +403,15 @@ async function handleTokenExchange(url: URL) {
 	if (!exchangeUrl) {
 		throw new NoExchangeUrl();
 	}
-	assertValidURL(exchangeUrl);
-	const exchangeRes = await fetch(exchangeUrl);
+	const exchange = parseAllowedURL(exchangeUrl, ALLOWED_EXCHANGE_HOSTS);
+	const exchangeRes = await fetch(exchange);
 	if (exchangeRes.status !== 200) {
-		const exchange = new URL(exchangeUrl);
 		// Clear sensitive token
-		exchange.search = "";
+		const loggedExchange = new URL(exchange);
+		loggedExchange.search = "";
 
 		throw new ExchangeFailed(
-			exchange.href,
+			loggedExchange.href,
 			exchangeRes.status,
 			await exchangeRes.text()
 		);
@@ -376,11 +424,11 @@ async function handleTokenExchange(url: URL) {
 		typeof session.token !== "string" ||
 		typeof session.prewarm !== "string"
 	) {
-		const exchange = new URL(exchangeUrl);
 		// Clear sensitive token
-		exchange.search = "";
+		const loggedExchange = new URL(exchange);
+		loggedExchange.search = "";
 		throw new ExchangeFailed(
-			exchange.href,
+			loggedExchange.href,
 			exchangeRes.status,
 			JSON.stringify(session)
 		);
