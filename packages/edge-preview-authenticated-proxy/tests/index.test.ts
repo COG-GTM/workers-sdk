@@ -3,7 +3,7 @@ import { exports } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, it, vi } from "vitest";
 
 // Mock URL for the remote worker - all outbound fetches will be intercepted
-const MOCK_REMOTE_URL = "http://mock-remote.test";
+const MOCK_REMOTE_URL = "https://mock-remote.workers.dev";
 
 function removeUUID(str: string) {
 	return str.replace(
@@ -112,6 +112,26 @@ describe("Preview Worker", () => {
 			`"{"error":"Error","message":"Invalid URL"}"`
 		);
 	});
+	it.for([
+		"https://evil.example.com/exchange",
+		"http://mock-remote.workers.dev/exchange",
+		"https://mock-remote.workers.dev.evil.example.com/exchange",
+		"https://169.254.169.254/latest/meta-data",
+		"https://mock-remote.workers.dev:8080/exchange",
+	])("should reject exchange_url %s", async (exchangeUrl, { expect }) => {
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const resp = await exports.default.fetch(
+			`https://preview.cloudflarepreviews.com/exchange?exchange_url=${encodeURIComponent(
+				exchangeUrl
+			)}`,
+			{ method: "POST" }
+		);
+		expect(resp.status).toBe(403);
+		expect(await resp.json()).toMatchObject({ message: "URL not allowed" });
+		expect(fetch).not.toHaveBeenCalledWith(
+			expect.objectContaining({ href: exchangeUrl })
+		);
+	});
 	it("should allow tokens > 4096 bytes", async ({ expect }) => {
 		// 4096 is the size limit for cookies
 		const token = randomBytes(4096).toString("hex");
@@ -197,6 +217,23 @@ describe("Preview Worker", () => {
 		expect(await resp.text()).toMatchInlineSnapshot(
 			`"{"error":"Error","message":"Invalid URL"}"`
 		);
+	});
+
+	it.for([
+		"https://evil.example.com",
+		"http://mock-remote.workers.dev",
+		"https://mock-remote.workers.dev.evil.example.com",
+		"https://127.0.0.1",
+	])("should reject remote %s", async (remote, { expect }) => {
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const resp = await exports.default.fetch(
+			`https://random-data.preview.cloudflarepreviews.com/.update-preview-token?token=TEST_TOKEN&remote=${encodeURIComponent(
+				remote
+			)}&suffix=${encodeURIComponent("/hello?world")}`
+		);
+		expect(resp.status).toBe(403);
+		expect(await resp.json()).toMatchObject({ message: "URL not allowed" });
+		expect(resp.headers.get("set-cookie")).toBe(null);
 	});
 
 	it("should convert cookie to header", async ({ expect }) => {
@@ -440,6 +477,29 @@ describe("Raw HTTP preview", () => {
 		);
 
 		expect(await resp.text()).toEqual("PUT");
+	});
+
+	it.for([
+		"https://evil.example.com",
+		"http://mock-remote.workers.dev",
+		"https://mock-remote.workers.dev.evil.example.com",
+		"https://192.168.0.1",
+	])("should reject X-CF-Remote %s", async (remote, { expect }) => {
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const resp = await exports.default.fetch(
+			`https://0000.rawhttp.cloudflarepreviews.com/`,
+			{
+				method: "GET",
+				headers: {
+					origin: "https://cloudflare.dev",
+					"X-CF-Token": "TEST_TOKEN",
+					"X-CF-Remote": remote,
+				},
+			}
+		);
+
+		expect(resp.status).toBe(403);
+		expect(await resp.json()).toMatchObject({ message: "URL not allowed" });
 	});
 
 	it("should strip cf-ew-raw- prefix from headers which have it before hitting the user-worker", async ({
